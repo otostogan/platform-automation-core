@@ -183,9 +183,88 @@ class VerifyStepTest(unittest.TestCase):
 
         # --fail turned the 401 of a closed host into a failed deployment
         self.assertNotIn("--fail", step)
-        self.assertIn("--write-out '%{http_code}'", step)
+        self.assertIn("--write-out '%{http_code} %{redirect_url}'", step)
         self.assertIn('[ "${HEALTHCHECK_PROTECTED}" = "true" ]', step)
         self.assertIn('[ "${status}" != "401" ]', step)
+
+    def test_the_proxys_redirect_to_https_is_followed_not_trusted(self) -> None:
+        """With a certificate the proxy redirects before the application and
+        before any password; a redirect alone proves neither."""
+        step = self.workflow.split("- name: Verify deployed release", 1)[1].split(
+            "- name:", 1
+        )[0]
+
+        self.assertIn('= "https://${HEALTHCHECK_HOST}${HEALTHCHECK_PATH}" ]', step)
+        self.assertIn("--resolve '${HEALTHCHECK_HOST}:443:127.0.0.1'", step)
+
+    def test_the_step_decides_every_case_the_proxy_can_answer(self) -> None:
+        import os
+        import subprocess
+
+        import yaml
+
+        document = yaml.safe_load(self.workflow)
+        script = next(
+            step["run"]
+            for job in document["jobs"].values()
+            for step in job.get("steps", [])
+            if step.get("name") == "Verify deployed release"
+        )
+        host, path = "app.example.invalid", "/healthz"
+        secure = f"https://{host}{path}"
+        cases = (
+            # closed, over HTTP, over HTTPS (None: must not be asked), passes
+            ("true", "401 ", None, True),
+            ("true", f"301 {secure}", "401 ", True),
+            ("true", f"301 {secure}", "200 ", False),
+            ("true", "200 ", None, False),
+            ("true", f"301 {secure}", "000 ", False),
+            ("false", "200 ", None, True),
+            ("false", f"301 {secure}", "200 ", True),
+            ("false", f"301 {secure}", "502 ", False),
+            ("false", f"302 http://{host}/login", None, True),
+            ("false", "404 ", None, False),
+            ("false", "000 ", None, False),
+            ("false", f"301 {secure}", "401 ", False),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            stub = Path(directory) / "tailscale"
+            stub.write_text(
+                "#!/bin/sh\n"
+                'case "$*" in\n'
+                '  *"platform status"*) echo "{}" ;;\n'
+                '  *"https://"*) printf "%s" "$STUB_HTTPS"; echo https >> "$STUB_LOG" ;;\n'
+                '  *) printf "%s" "$STUB_HTTP"; echo http >> "$STUB_LOG" ;;\n'
+                "esac\n",
+                encoding="utf-8",
+            )
+            stub.chmod(0o755)
+            for closed, plain, secured, passes in cases:
+                log = Path(directory) / "log"
+                log.write_text("", encoding="utf-8")
+                result = subprocess.run(
+                    ["bash", "-e", "-o", "pipefail", "-c", script],
+                    env={
+                        **os.environ,
+                        "PATH": f"{directory}:{os.environ['PATH']}",
+                        "STUB_HTTP": plain,
+                        "STUB_HTTPS": secured or "999 ",
+                        "STUB_LOG": str(log),
+                        "HEALTHCHECK_PROTECTED": closed,
+                        "HEALTHCHECK_HOST": host,
+                        "HEALTHCHECK_PATH": path,
+                        "PROJECT": "example",
+                        "ENVIRONMENT": "production",
+                        "TARGET_HOST": "platform-host-1",
+                    },
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                case = (closed, plain, secured)
+                self.assertEqual(result.returncode == 0, passes, (case, result.stderr))
+                asked = log.read_text(encoding="utf-8").split()
+                self.assertEqual("https" in asked, secured is not None, case)
 
     def test_the_action_hands_the_answer_over(self) -> None:
         self.assertIn("steps.prepare.outputs.healthcheck_protected", self.action)

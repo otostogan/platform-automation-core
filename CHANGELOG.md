@@ -8,12 +8,16 @@ release.
 ## [Unreleased]
 
 - A deployment of an application whose first domain is closed by `auth` no
-  longer ends in a failed workflow. The last step asked the proxy for the
-  healthcheck path with `curl --fail`, and a closed host answers 401 before
-  the application is reached — after the release was already serving. The
-  step now reads the status: on a closed host 401 is the expected answer
-  and anything else fails, an open door included; elsewhere it is 2xx or
-  3xx as before.
+  longer ends in a failed workflow on its first run. The last step asked the
+  proxy for the healthcheck path with `curl --fail`, and before the host has
+  its certificate a closed host answers 401 — after the release was already
+  serving. The step now reads the answer: on a closed host 401 is expected
+  and anything else fails, an open door included.
+- The same step no longer takes the proxy's redirect to HTTPS for an answer.
+  Once a host has its certificate, every deployment was verified by a 301
+  alone, which proves neither the application nor a password. The redirect
+  is followed to the same address over HTTPS on the host; a closed host must
+  answer 401 there and an open one 2xx or 3xx.
 
 ## [0.39.1] - 2026-12-04
 
