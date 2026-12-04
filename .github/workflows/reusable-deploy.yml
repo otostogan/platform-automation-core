@@ -227,6 +227,7 @@ jobs:
                   ENVIRONMENT: ${{ steps.bundle.outputs.environment }}
                   HEALTHCHECK_HOST: ${{ steps.bundle.outputs.healthcheck_host }}
                   HEALTHCHECK_PATH: ${{ steps.bundle.outputs.healthcheck_path }}
+                  HEALTHCHECK_PROTECTED: ${{ steps.bundle.outputs.healthcheck_protected }}
                   PROJECT: ${{ steps.bundle.outputs.project }}
                   TARGET_HOST: ${{ inputs.target_host }}
               run: |
@@ -236,14 +237,34 @@ jobs:
                           --environment '${ENVIRONMENT}' \
                           --json"
 
-                  tailscale ssh "deploy@${TARGET_HOST}" \
-                      "curl \
-                          --fail \
-                          --silent \
-                          --show-error \
-                          --max-time 10 \
-                          --header 'Host: ${HEALTHCHECK_HOST}' \
-                          'http://127.0.0.1${HEALTHCHECK_PATH}'"
+                  # Through the proxy, the way a visitor arrives. A host closed by
+                  # a password answers 401 before the application is asked: there
+                  # that is the proof — the host is routed and the lock is on — and
+                  # anything else, an open door included, fails the deployment.
+                  status="$(
+                      tailscale ssh "deploy@${TARGET_HOST}" \
+                          "curl \
+                              --silent \
+                              --show-error \
+                              --max-time 10 \
+                              --output /dev/null \
+                              --write-out '%{http_code}' \
+                              --header 'Host: ${HEALTHCHECK_HOST}' \
+                              'http://127.0.0.1${HEALTHCHECK_PATH}'"
+                  )"
+
+                  if [ "${HEALTHCHECK_PROTECTED}" = "true" ]; then
+                      if [ "${status}" != "401" ]; then
+                          echo "${HEALTHCHECK_HOST} is declared closed by a password, but the proxy answered ${status}, not 401." >&2
+                          exit 1
+                      fi
+                      echo "${HEALTHCHECK_HOST} asks for the password (401), as declared."
+                  elif [ "${status}" -lt 200 ] || [ "${status}" -ge 400 ]; then
+                      echo "GET ${HEALTHCHECK_PATH} (Host: ${HEALTHCHECK_HOST}) answered ${status} through the proxy." >&2
+                      exit 1
+                  else
+                      echo "GET ${HEALTHCHECK_PATH} (Host: ${HEALTHCHECK_HOST}) answered ${status} through the proxy."
+                  fi
 
             - name: Remove transferred deployment bundle
               if: ${{ always() && steps.tailscale.outcome == 'success' }}
