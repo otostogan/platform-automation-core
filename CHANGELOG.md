@@ -7,6 +7,8 @@ release.
 
 ## [Unreleased]
 
+## [0.39.0] - 2026-12-04
+
 - `database.diagnostics` in the manifest, for a database the platform runs:
   `slow_query_ms` logs statements slower than the threshold with their text
   and never with their parameter values, and `statement_statistics: true`
