@@ -7,6 +7,8 @@ release.
 
 ## [Unreleased]
 
+## [0.39.1] - 2026-12-04
+
 - `Grafana: issue a read-only token` in the console: a Viewer service
   account `platform-read` and a thirty-day token, written beside the admin
   password with mode 0600. It reads dashboards and queries Loki and
