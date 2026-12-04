@@ -7,6 +7,8 @@ release.
 
 ## [Unreleased]
 
+## [0.39.2] - 2026-12-04
+
 - A deployment of an application whose first domain is closed by `auth` no
   longer ends in a failed workflow on its first run. The last step asked the
   proxy for the healthcheck path with `curl --fail`, and before the host has
