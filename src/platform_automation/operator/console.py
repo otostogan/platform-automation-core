@@ -1316,17 +1316,15 @@ def grafana_action(context: Context, host, prompts) -> Action:
         password_file = grafana.password_path(context.root, host)
         # Said in a file while the tunnel is open, so whoever reads with a
         # token finds the port without being told; removed when it closes.
+        url = f"http://127.0.0.1:{port}"
         announced = (
             grafana.address_path(password_file, host.name) if password_file else None
         )
+        if announced is not None and not grafana.announce(announced, url):
+            announced = None  # another open tunnel to this host keeps the file
         try:
-            if announced is not None:
-                try:
-                    announced.write_text(f"http://127.0.0.1:{port}\n", encoding="utf-8")
-                except OSError:
-                    announced = None
             print()
-            print(f"{GREEN}Grafana is at http://127.0.0.1:{port}{RESET}")
+            print(f"{GREEN}Grafana is at {url}{RESET}")
             if port != GRAFANA_PORT:
                 print(
                     f"{DIM}  {GRAFANA_PORT} is taken by another tunnel; this one is on {port}{RESET}"
@@ -1357,7 +1355,7 @@ def grafana_action(context: Context, host, prompts) -> Action:
         finally:
             close_tunnel(tunnel)
             if announced is not None:
-                announced.unlink(missing_ok=True)
+                grafana.withdraw(announced, url)
         print(f"{GREEN}tunnel closed{RESET}")
         return 0
 

@@ -11,11 +11,13 @@ from platform_automation.operator.grafana import (
     GrafanaError,
     SERVICE_ACCOUNT,
     address_path,
+    announce,
     free_local_port,
     issue_read_token,
     read_password,
     reading_commands,
     token_path,
+    withdraw,
     write_private,
 )
 
@@ -186,10 +188,42 @@ class FilesTest(unittest.TestCase):
         path.write_text("old\n", encoding="utf-8")
         path.chmod(0o644)
 
+        held = path.open(encoding="utf-8")  # a reader that had the old file open
+        self.addCleanup(held.close)
+
         write_private(path, "glsa_synthetic\n")
 
         self.assertEqual(path.read_text(encoding="utf-8"), "glsa_synthetic\n")
         self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        # the secret went into a new private file; the readable one never held it
+        self.assertEqual(held.read(), "old\n")
+        self.assertEqual([item.name for item in self.keys.iterdir()], [path.name])
+
+    def test_closing_one_tunnel_keeps_the_address_of_another(self) -> None:
+        path = self.keys / "platform-host-1-grafana.url"
+        first, second = "http://127.0.0.1:13000", "http://127.0.0.1:13001"
+        alive = {first}
+
+        self.assertTrue(announce(path, first, alive=lambda url: url in alive))
+        # a second console, same host: the first tunnel still answers
+        self.assertFalse(announce(path, second, alive=lambda url: url in alive))
+        withdraw(path, second)
+        self.assertEqual(path.read_text(encoding="utf-8").strip(), first)
+
+        withdraw(path, first)
+        self.assertFalse(path.exists())
+
+    def test_an_address_left_by_a_dead_tunnel_is_taken_over(self) -> None:
+        path = self.keys / "platform-host-1-grafana.url"
+        self.keys.mkdir()
+        path.write_text("http://127.0.0.1:13000\n", encoding="utf-8")
+
+        self.assertTrue(
+            announce(path, "http://127.0.0.1:13001", alive=lambda url: False)
+        )
+        self.assertEqual(
+            path.read_text(encoding="utf-8").strip(), "http://127.0.0.1:13001"
+        )
 
     def test_a_missing_or_empty_password_file_is_said(self) -> None:
         with self.assertRaises(GrafanaError):

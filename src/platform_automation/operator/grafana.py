@@ -83,11 +83,67 @@ def address_path(password_file: Path, host_name: str) -> Path:
 
 
 def write_private(path: Path, text: str) -> None:
+    """Replace the file with one that was private before the secret went in.
+
+    Opening an existing file keeps the permissions it has, so a token written
+    into a file someone left readable is readable while it is written. A new
+    file is created private and moved into place instead.
+    """
+    import tempfile
+
     path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-        stream.write(text)
-    os.chmod(path, 0o600)
+    descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        os.fchmod(descriptor, 0o600)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            stream.write(text)
+        os.replace(temporary, path)
+    except BaseException:
+        Path(temporary).unlink(missing_ok=True)
+        raise
+
+
+def answers(url: str) -> bool:
+    """Whether something listens where an announcement points."""
+    try:
+        port = int(url.rsplit(":", 1)[1])
+    except (IndexError, ValueError):
+        return False
+    try:
+        socket.create_connection(("127.0.0.1", port), timeout=1).close()
+    except OSError:
+        return False
+    return True
+
+
+def announce(path: Path, url: str, alive=answers) -> bool:
+    """Say where the open tunnel is; True when the file is now this tunnel's.
+
+    Another console may hold a tunnel to the same host. Its announcement is
+    left alone while that tunnel answers, so closing either one never takes
+    the address away from the other.
+    """
+    try:
+        current = path.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        current = ""
+    if current and current != url and alive(current):
+        return False
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(url + "\n", encoding="utf-8")
+    except OSError:
+        return False
+    return True
+
+
+def withdraw(path: Path, url: str) -> None:
+    """Remove the announcement only while it is still this tunnel's."""
+    try:
+        if path.read_text(encoding="utf-8").strip() == url:
+            path.unlink()
+    except (OSError, UnicodeDecodeError):
+        pass
 
 
 def call(
