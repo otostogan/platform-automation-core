@@ -7,6 +7,25 @@ release.
 
 ## [Unreleased]
 
+- `database.diagnostics` in the manifest, for a database the platform runs:
+  `slow_query_ms` logs statements slower than the threshold with their text
+  and never with their parameter values, and `statement_statistics: true`
+  loads `pg_stat_statements` and creates the extension. The settings go to
+  PostgreSQL on its command line rather than into the data volume, so they
+  are visible in the manifest, identical on every stand, and applied by a
+  restart of the database on the next deployment.
+- A third standard dashboard, Database: whether the database answers, its
+  size, connections against `max_connections`, the oldest open transaction,
+  cache use, transactions, rows and blocks for every platform database with
+  no declaration, and — with `statement_statistics` — the statements the
+  database spends its time on, with calls, mean time and rows, next to the
+  slow-statement log. The platform asks each database from inside its
+  container every thirty seconds; no exporter, credential or network is
+  added.
+- A password rotation switches statement logging off for its own session, so
+  the statement that carries the new password cannot reach the log through a
+  slow-statement threshold or a failure.
+
 ## [0.38.2] - 2026-11-26
 
 - `platform update` in an application no longer refuses when the console is

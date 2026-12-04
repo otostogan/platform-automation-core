@@ -475,6 +475,47 @@ def database_resources(
     return service, command
 
 
+STATEMENT_STATISTICS = "pg_stat_statements"
+
+
+def database_diagnostics(diagnostics: Optional[dict[str, Any]]) -> list[str]:
+    """Server settings behind ``database.diagnostics``, as ``-c`` arguments.
+
+    On the command line, not in the data volume: a setting written there by
+    hand is described nowhere and is gone with the volume.
+
+    A slow statement is logged with its text and never with its parameter
+    values — those are the application's data, and the log leaves the host.
+    Statement statistics keep statements in normalised form; utility
+    commands are left out, because a password change is one of them and its
+    text is not normalised.
+    """
+    if not diagnostics:
+        return []
+    flags = []
+    slow = diagnostics.get("slow_query_ms")
+    if slow is not None:
+        flags += [
+            "-c",
+            f"log_min_duration_statement={int(slow)}ms",
+            "-c",
+            "log_parameter_max_length=0",
+        ]
+    if diagnostics.get("statement_statistics"):
+        flags += [
+            "-c",
+            f"shared_preload_libraries={STATEMENT_STATISTICS}",
+            "-c",
+            f"{STATEMENT_STATISTICS}.track_utility=off",
+        ]
+    return flags
+
+
+def statement_statistics_enabled(manifest: dict[str, Any]) -> bool:
+    diagnostics = (manifest.get("database") or {}).get("diagnostics") or {}
+    return bool(diagnostics.get("statement_statistics"))
+
+
 def build_database_compose(
     project: str,
     environment: str,
@@ -482,9 +523,13 @@ def build_database_compose(
     database_env_path: Path,
     postgres_major: int,
     resources: Optional[dict[str, Any]] = None,
+    diagnostics: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     resource = database_resource_name(project, environment)
     sizing, command = database_resources(resources)
+    flags = database_diagnostics(diagnostics)
+    if flags:
+        command = [*(command or ["postgres"]), *flags]
 
     return {
         "name": resource,
@@ -712,6 +757,7 @@ def ensure_project_database(
         database_env_path,
         manifest["database"]["postgres_major"],
         manifest["database"].get("resources"),
+        manifest["database"].get("diagnostics"),
     )
     write_private_file(
         compose_path,
@@ -730,7 +776,59 @@ def ensure_project_database(
         runner=runner,
     )
 
+    if statement_statistics_enabled(manifest):
+        create_statement_statistics(
+            project, environment, password, docker_executable, runner=runner
+        )
+
     return password
+
+
+def create_statement_statistics(
+    project: str,
+    environment: str,
+    password: str,
+    docker_executable: Path,
+    runner=subprocess.run,
+) -> None:
+    """The view the library fills; creating it again is a no-op.
+
+    It is a database object, so a dump carries it and a restore brings it
+    back; the library is preloaded by the command line the platform writes.
+    """
+    try:
+        result = runner(
+            [
+                str(docker_executable),
+                "exec",
+                "--interactive",
+                "--env",
+                f"PGPASSWORD={password}",
+                database_container_name(project, environment),
+                "psql",
+                "--username",
+                DATABASE_USER,
+                "--dbname",
+                DATABASE_NAME,
+                "--quiet",
+                "--set",
+                "ON_ERROR_STOP=1",
+            ],
+            input=f"CREATE EXTENSION IF NOT EXISTS {STATEMENT_STATISTICS};\n".encode(
+                "utf-8"
+            ),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+            timeout=120,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise DatabaseRuntimeError(
+            "statement statistics could not be enabled"
+        ) from error
+
+    if result.returncode != 0:
+        raise DatabaseRuntimeError("statement statistics could not be enabled")
 
 
 def alter_database_password(
@@ -753,7 +851,13 @@ def alter_database_password(
     if not SAFE_PASSWORD_PATTERN.fullmatch(new_password):
         raise DatabaseRuntimeError("generated password has unexpected characters")
 
+    # The statement carries the password as a literal. With a slow-statement
+    # threshold in force it could be logged for taking too long, and on
+    # failure for failing — so this session logs neither.
     statement = (
+        "SET log_min_duration_statement = -1;\n"
+        "SET log_min_error_statement = 'panic';\n"
+        "SET log_statement = 'none';\n"
         f"\\set password '{new_password}'\n"
         f"ALTER USER {DATABASE_USER} WITH PASSWORD :'password';\n"
     ).encode("utf-8")

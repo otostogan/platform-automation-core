@@ -215,6 +215,51 @@ class DatabaseComposeTest(unittest.TestCase):
         # and never shrinks below what the image needs
         self.assertEqual(self.resourced(memory="512m")["shm_size"], "128m")
 
+    def diagnosed(self, diagnostics, resources=None) -> dict:
+        return build_database_compose(
+            "example",
+            "lab",
+            PINNED_IMAGE,
+            Path("/run/platform/secrets/example/lab/database.env"),
+            postgres_major=17,
+            resources=resources,
+            diagnostics=diagnostics,
+        )["services"]["postgres"]
+
+    def test_slow_statements_are_logged_without_their_parameters(self) -> None:
+        command = self.diagnosed({"slow_query_ms": 250})["command"]
+
+        self.assertEqual(command[0], "postgres")
+        self.assertIn("log_min_duration_statement=250ms", command)
+        # the values are the application's data, and the log leaves the host
+        self.assertIn("log_parameter_max_length=0", command)
+        self.assertNotIn("shared_preload_libraries=pg_stat_statements", command)
+
+    def test_statement_statistics_leave_utility_commands_out(self) -> None:
+        command = self.diagnosed({"statement_statistics": True})["command"]
+
+        self.assertIn("shared_preload_libraries=pg_stat_statements", command)
+        # a password change is a utility command, and its text is not normalised
+        self.assertIn("pg_stat_statements.track_utility=off", command)
+        self.assertFalse(any("log_min_duration" in word for word in command))
+
+    def test_diagnostics_join_the_resources_on_one_command_line(self) -> None:
+        command = self.diagnosed(
+            {"slow_query_ms": 100, "statement_statistics": True}, {"memory": "1g"}
+        )["command"]
+
+        self.assertEqual(command.count("postgres"), 1)
+        self.assertIn("shared_buffers=256MB", command)
+        self.assertIn("log_min_duration_statement=100ms", command)
+        # every setting is its own -c pair
+        switches = [command[index] for index in range(1, len(command), 2)]
+        self.assertEqual(switches, ["-c"] * (len(command) // 2))
+
+    def test_a_database_that_asks_for_nothing_keeps_its_command(self) -> None:
+        # an unchanged Compose file is what keeps a deploy from restarting it
+        self.assertNotIn("command", self.diagnosed(None))
+        self.assertNotIn("command", self.diagnosed({"statement_statistics": False}))
+
     def test_compose_round_trips_through_yaml(self) -> None:
         self.assertEqual(
             yaml.safe_load(yaml.safe_dump(self.compose)),
@@ -367,6 +412,76 @@ class EnsureProjectDatabaseTest(unittest.TestCase):
 
         self.assertEqual(service["mem_limit"], "1024m")
         self.assertIn("shared_buffers=256MB", service["command"])
+
+    def test_statement_statistics_create_the_view_after_the_start(self) -> None:
+        manifest = docker_manifest()
+        manifest["database"]["diagnostics"] = {"statement_statistics": True}
+
+        self.ensure(manifest=manifest)
+
+        actions = [self.runner.action(call) for call in self.runner.calls]
+        self.assertEqual(actions[-2:], ["up", "alter"])
+        self.assertEqual(
+            self.runner.inputs[-1],
+            b"CREATE EXTENSION IF NOT EXISTS pg_stat_statements;\n",
+        )
+        compose = yaml.safe_load(
+            (self.databases_root / "example" / "lab" / "compose.yml").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertIn(
+            "shared_preload_libraries=pg_stat_statements",
+            compose["services"]["postgres"]["command"],
+        )
+
+    def test_a_slow_log_alone_runs_nothing_in_the_database(self) -> None:
+        manifest = docker_manifest()
+        manifest["database"]["diagnostics"] = {"slow_query_ms": 100}
+
+        self.ensure(manifest=manifest)
+
+        self.assertNotIn("alter", [self.runner.action(c) for c in self.runner.calls])
+
+    def test_a_view_that_cannot_be_created_fails_the_deploy(self) -> None:
+        manifest = docker_manifest()
+        manifest["database"]["diagnostics"] = {"statement_statistics": True}
+        self.runner.fail_actions.add("alter")
+
+        with self.assertRaises(DatabaseRuntimeError):
+            self.ensure(manifest=manifest)
+
+    def test_a_rotation_is_never_written_to_the_log(self) -> None:
+        """With a slow-statement threshold the statement that carries the
+        password could be logged for its duration, or for failing."""
+        from platform_automation.database_runtime import rotate_database_password
+
+        self.ensure()
+        rotate_database_password(
+            project="example",
+            environment="lab",
+            recipients=RECIPIENTS,
+            databases_root=self.databases_root,
+            runtime_secrets_root=self.runtime_root,
+            age_key_file=self.age_key_file,
+            sops_executable=Path("sops"),
+            docker_executable=Path("docker"),
+            runner=self.runner,
+        )
+
+        statement = next(
+            sent
+            for call, sent in zip(self.runner.calls, self.runner.inputs)
+            if "psql" in call
+        ).decode("utf-8")
+        alter = statement.index("ALTER USER")
+        for setting in (
+            "SET log_min_duration_statement = -1;",
+            "SET log_min_error_statement = 'panic';",
+            "SET log_statement = 'none';",
+        ):
+            self.assertIn(setting, statement)
+            self.assertLess(statement.index(setting), alter)
 
     def test_second_deploy_reuses_password_and_image_pin(self) -> None:
         first = self.ensure()

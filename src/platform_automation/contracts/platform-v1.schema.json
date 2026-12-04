@@ -428,6 +428,21 @@
 							"maxLength": 8
 						}
 					}
+				},
+				"diagnostics": {
+					"type": "object",
+					"additionalProperties": false,
+					"minProperties": 1,
+					"properties": {
+						"slow_query_ms": {
+							"type": "integer",
+							"minimum": 10,
+							"maximum": 600000
+						},
+						"statement_statistics": {
+							"type": "boolean"
+						}
+					}
 				}
 			},
 			"allOf": [
@@ -449,8 +464,17 @@
 							}
 						},
 						"not": {
-							"required": [
-								"resources"
+							"anyOf": [
+								{
+									"required": [
+										"resources"
+									]
+								},
+								{
+									"required": [
+										"diagnostics"
+									]
+								}
 							]
 						}
 					}
@@ -484,6 +508,13 @@
 								"not": {
 									"required": [
 										"resources"
+									]
+								}
+							},
+							{
+								"not": {
+									"required": [
+										"diagnostics"
 									]
 								}
 							}
