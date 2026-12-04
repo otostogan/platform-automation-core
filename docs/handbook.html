@@ -10981,6 +10981,29 @@ observability_grafana_admin_password_source: {{keydir}}/{{host}}-grafana.passwor
   <strong>Grafana: open through a tunnel</strong>. Консоль поднимет туннель, напечатает
   <code>http://127.0.0.1:13000</code> и закроет его по Enter. Пользователь
   <code>admin</code>, пароль — содержимое файла из шага выше.</p>
+  <p>Порт <code>13000</code> занят — например, открыт туннель к Grafana другого
+  хоста — консоль берёт следующий свободный и печатает его: две Grafana открыты
+  одновременно, каждая на своём порту. Пока туннель открыт, его адрес лежит в файле
+  <code>&lt;хост&gt;-grafana.url</code> рядом с файлом пароля и удаляется при закрытии —
+  так тот, кто читает Grafana из скрипта, находит порт сам.</p>
+  <h3>Ключ на чтение</h3>
+  <p>Логи и метрики нужны не только оператору: коллеге, скрипту замера, помощнику,
+  который разбирает прогон. Давать для этого пароль администратора или вход на сервер
+  незачем. Действие <strong>Grafana: issue a read-only token</strong> на минуту
+  открывает туннель, заводит в Grafana служебную запись <code>platform-read</code> с
+  ролью Viewer и кладёт её токен в файл <code>&lt;хост&gt;-grafana-read.token</code> рядом
+  с файлом пароля, с правами 0600. Токен читает дашборды и запрашивает оба источника —
+  Loki и Prometheus; править, администрировать и ходить на сервер он не может. Живёт
+  30 дней; повторный запуск выдаёт новый и заменяет файл, прежний доживает свой срок.
+  Отозвать раньше: Administration → Users and access → Service accounts →
+  <code>platform-read</code>. Консоль печатает готовые запросы; они читают и токен, и
+  адрес туннеля из файлов, поэтому в них нет ни ключа, ни порта:</p>
+<pre><code>curl -s -H "Authorization: Bearer $(cat {{keydir}}/{{host}}-grafana-read.token)" --get \
+  "$(cat {{keydir}}/{{host}}-grafana.url)/api/datasources/proxy/uid/platform-loki/loki/api/v1/query_range" \
+  --data-urlencode 'query={project="{{project}}",environment="{{env}}",service="web"}' \
+  --data-urlencode "start=$(($(date +%s) - 3600))" --data-urlencode "end=$(date +%s)"</code></pre>
+  <p>Токен работает, только пока открыт туннель: Grafana наружу не опубликована, и
+  ключ на чтение этого не меняет.</p>
   <p>Руками то же самое:</p>
 <pre><code>ssh ops@{{tailnet}} "sudo -n docker inspect --format '{{ range .NetworkSettings.Networks }}{{ .IPAddress }}{{ end }}' platform-grafana"
 ssh -N -L 13000:&lt;адрес&gt;:3000 ops@{{tailnet}}</code></pre>

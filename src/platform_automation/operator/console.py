@@ -823,6 +823,7 @@ def host_actions(context: Context, host, prompts=None) -> list:
     if prompts is not None:
         actions.append(logs_action(context, address, user, identity, prompts))
         actions.append(grafana_action(context, host, prompts))
+        actions.append(grafana_token_action(context, host, prompts))
         actions.append(alerts_action(context, host, prompts))
     if prompts is not None:
         actions += [
@@ -1231,18 +1232,20 @@ def rollback_action(context: Context, scope, prompts) -> Action:
     )
 
 
-def grafana_action(context: Context, host, prompts) -> Action:
-    """Grafana publishes nothing on the host; the operator's SSH carries it for a while."""
-    import select
-    import shlex
-    import socket
+GRAFANA_PORT = 13000
 
-    from .context import load_yaml as read_document
-    from .doctor import host_secret_path
+
+def grafana_tunnel(host, port: int):
+    """Open the tunnel to the host's Grafana; ``(process, None)`` or ``(None, why)``.
+
+    Grafana publishes nothing on the host, so the container's address is
+    asked first and the operator's SSH carries the rest.
+    """
+    import shlex
+
     from .logs import ssh_command
 
     address, user, identity = host_connection(host)
-    LOCAL_PORT = 13000
     inspect = shlex.join(
         [
             "sudo",
@@ -1254,64 +1257,89 @@ def grafana_action(context: Context, host, prompts) -> Action:
             "platform-grafana",
         ]
     )
+    print(f"{DIM}→ ssh {user}@{address} '{inspect}'{RESET}")
+    found = checked_run(
+        ssh_command(address, user, inspect, identity),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+        timeout=30,
+    )
+    container = found.stdout.decode("utf-8", "replace").strip()
+    if found.returncode != 0 or not container:
+        return None, "not running"
+    command = ["ssh", "-N", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes"]
+    if identity is not None:
+        command += ["-i", str(identity)]
+    command += ["-L", f"127.0.0.1:{port}:{container}:3000", f"{user}@{address}"]
+    return subprocess.Popen(command, stdin=subprocess.DEVNULL), None
 
-    def password_hint() -> str:
-        key = "observability_grafana_admin_password_source"
-        path = host_secret_path(context.root, host, key)
-        if path is None:
-            shared = read_document(
-                context.root / "inventory/group_vars/all/local-secrets.yml"
-            )
-            value = shared.get(key) if isinstance(shared, dict) else None
-            path = Path(str(value)).expanduser() if value else None
-        return (
-            f"the content of {path}"
-            if path
-            else "the file named by observability_grafana_admin_password_source"
-        )
+
+def close_tunnel(tunnel) -> None:
+    if tunnel.poll() is None:
+        tunnel.terminate()
+        try:
+            tunnel.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            tunnel.kill()
+
+
+def grafana_not_running(host) -> None:
+    print(f"{RED}Grafana is not running on {host.name}{RESET}")
+    print(
+        f"{DIM}  set observability_enabled: true for the host and converge —"
+        f" handbook: {HANDBOOK}#/ref-observability{RESET}"
+    )
+
+
+def grafana_action(context: Context, host, prompts) -> Action:
+    """Grafana publishes nothing on the host; the operator's SSH carries it for a while."""
+    import select
+
+    from . import grafana
+
+    address, user, _ = host_connection(host)
 
     def run() -> int:
-        probe = socket.socket()
-        try:
-            probe.bind(("127.0.0.1", LOCAL_PORT))
-        except OSError:
+        port = grafana.free_local_port(GRAFANA_PORT)
+        if port is None:
             print(
-                f"{RED}127.0.0.1:{LOCAL_PORT} is busy — another tunnel is still open{RESET}"
+                f"{RED}127.0.0.1:{GRAFANA_PORT}–{GRAFANA_PORT + grafana.PORT_ATTEMPTS - 1}"
+                f" are all busy — close a tunnel first{RESET}"
             )
             return 1
-        finally:
-            probe.close()
-        print(f"{DIM}→ ssh {user}@{address} '{inspect}'{RESET}")
-        found = checked_run(
-            ssh_command(address, user, inspect, identity),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            check=False,
-            timeout=30,
+        tunnel, _ = grafana_tunnel(host, port)
+        if tunnel is None:
+            grafana_not_running(host)
+            return 1
+        password_file = grafana.password_path(context.root, host)
+        # Said in a file while the tunnel is open, so whoever reads with a
+        # token finds the port without being told; removed when it closes.
+        announced = (
+            grafana.address_path(password_file, host.name) if password_file else None
         )
-        container = found.stdout.decode("utf-8", "replace").strip()
-        if found.returncode != 0 or not container:
-            print(f"{RED}Grafana is not running on {host.name}{RESET}")
-            print(
-                f"{DIM}  set observability_enabled: true for the host and converge —"
-                f" handbook: {HANDBOOK}#/ref-observability{RESET}"
-            )
-            return 1
-        command = ["ssh", "-N", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes"]
-        if identity is not None:
-            command += ["-i", str(identity)]
-        command += [
-            "-L",
-            f"127.0.0.1:{LOCAL_PORT}:{container}:3000",
-            f"{user}@{address}",
-        ]
-        tunnel = subprocess.Popen(command, stdin=subprocess.DEVNULL)
         try:
+            if announced is not None:
+                try:
+                    announced.write_text(f"http://127.0.0.1:{port}\n", encoding="utf-8")
+                except OSError:
+                    announced = None
             print()
-            print(f"{GREEN}Grafana is at http://127.0.0.1:{LOCAL_PORT}{RESET}")
+            print(f"{GREEN}Grafana is at http://127.0.0.1:{port}{RESET}")
+            if port != GRAFANA_PORT:
+                print(
+                    f"{DIM}  {GRAFANA_PORT} is taken by another tunnel; this one is on {port}{RESET}"
+                )
             print("  user      admin")
-            print(f"  password  {password_hint()}")
+            print(
+                "  password  "
+                + (
+                    f"the content of {password_file}"
+                    if password_file
+                    else "the file named by observability_grafana_admin_password_source"
+                )
+            )
             print(
                 f"{DIM}  nothing is published on the host; this tunnel is the only way in{RESET}"
             )
@@ -1327,18 +1355,107 @@ def grafana_action(context: Context, host, prompts) -> Action:
         except KeyboardInterrupt:
             print()
         finally:
-            if tunnel.poll() is None:
-                tunnel.terminate()
-                try:
-                    tunnel.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    tunnel.kill()
+            close_tunnel(tunnel)
+            if announced is not None:
+                announced.unlink(missing_ok=True)
         print(f"{GREEN}tunnel closed{RESET}")
         return 0
 
     return Action(
         "Grafana: open through a tunnel",
-        f"ssh -N -L {LOCAL_PORT}:<grafana>:3000 {user}@{address}",
+        f"ssh -N -L {GRAFANA_PORT}:<grafana>:3000 {user}@{address}",
+        run,
+        "#/ref-observability",
+        remote=True,
+    )
+
+
+def grafana_token_action(context: Context, host, prompts, opener=None) -> Action:
+    """A key that reads logs and metrics and changes nothing, for a tool or a colleague."""
+    import socket
+    import time
+    from datetime import datetime, timezone
+
+    from . import grafana
+
+    address, user, _ = host_connection(host)
+
+    def run() -> int:
+        questionary, style = prompts
+        password_file = grafana.password_path(context.root, host)
+        try:
+            password = grafana.read_password(password_file)
+        except grafana.GrafanaError as error:
+            print(f"{RED}{error}{RESET}")
+            return 1
+        token_file = grafana.token_path(password_file, host.name)
+        address_file = grafana.address_path(password_file, host.name)
+        print(
+            f"{BOLD}A read-only key to the Grafana of {host.name}:{RESET} the Viewer service"
+            f" account {grafana.SERVICE_ACCOUNT}."
+        )
+        print(
+            "  it reads dashboards, logs and metrics; it cannot edit, administer or reach the host."
+        )
+        print(
+            f"  the token expires in {grafana.TOKEN_DAYS} days and is written to {token_file} (mode 0600)."
+        )
+        if token_file.exists():
+            print(
+                f"{DIM}  that file holds an earlier token; it is replaced, and the earlier one"
+                f" stays valid until it expires{RESET}"
+            )
+        if not questionary.confirm("Issue it?", default=True, style=style).ask():
+            print("cancelled — nothing issued")
+            return 130
+        port = grafana.free_local_port(GRAFANA_PORT)
+        if port is None:
+            print(f"{RED}no free local port for the tunnel{RESET}")
+            return 1
+        tunnel, _ = grafana_tunnel(host, port)
+        if tunnel is None:
+            grafana_not_running(host)
+            return 1
+        try:
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline and tunnel.poll() is None:
+                try:
+                    socket.create_connection(("127.0.0.1", port), timeout=1).close()
+                    break
+                except OSError:
+                    time.sleep(0.3)
+            else:
+                print(f"{RED}the tunnel to Grafana did not open{RESET}")
+                return 1
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            arguments = {} if opener is None else {"opener": opener}
+            token = grafana.issue_read_token(
+                f"http://127.0.0.1:{port}", password, stamp, **arguments
+            )
+        except grafana.GrafanaError as error:
+            print(f"{RED}{error}{RESET}")
+            return 1
+        finally:
+            close_tunnel(tunnel)
+        grafana.write_private(token_file, token + "\n")
+        print()
+        print(f"{GREEN}written: {token_file}{RESET}  (mode 0600)")
+        print(
+            "It works while a tunnel is open — Grafana: open through a tunnel —"
+            f" which writes its address to {address_file}."
+        )
+        print()
+        print(grafana.reading_commands(token_file, address_file))
+        print()
+        print(
+            f"{DIM}  to withdraw it: Grafana → Administration → Users and access →"
+            f" Service accounts → {grafana.SERVICE_ACCOUNT}{RESET}"
+        )
+        return 0
+
+    return Action(
+        "Grafana: issue a read-only token",
+        f"POST /api/serviceaccounts … as admin through ssh -L to {user}@{address}",
         run,
         "#/ref-observability",
         remote=True,
@@ -2166,7 +2283,6 @@ def _stderr(result) -> str:
 def database_actions(context: Context, scope, prompts) -> list:
     """A tunnel for the operator's own client, or psql on the host. Both leave no door open."""
     import select
-    import socket
 
     ident = ["--project", scope.project, "--environment", scope.environment]
     target_host = context.target_host
@@ -2191,16 +2307,12 @@ def database_actions(context: Context, scope, prompts) -> list:
         if not gate(questionary, style):
             print("cancelled")
             return 130
-        probe = socket.socket()
-        try:
-            probe.bind(("127.0.0.1", LOCAL_PORT))
-        except OSError:
-            print(
-                f"{RED}127.0.0.1:{LOCAL_PORT} is busy — another tunnel is still open{RESET}"
-            )
+        from .grafana import free_local_port
+
+        port = free_local_port(LOCAL_PORT)
+        if port is None:
+            print(f"{RED}no free local port from {LOCAL_PORT} up{RESET}")
             return 1
-        finally:
-            probe.close()
         arguments = ["database-session", *ident, "--minutes", "30"]
         print(
             f"{DIM}→ ssh ops@{target_host} 'sudo -n platform {' '.join(arguments)} --json'{RESET}"
@@ -2218,7 +2330,7 @@ def database_actions(context: Context, scope, prompts) -> list:
                 "-o",
                 "ExitOnForwardFailure=yes",
                 "-L",
-                f"127.0.0.1:{LOCAL_PORT}:{session['address']}:{session['port']}",
+                f"127.0.0.1:{port}:{session['address']}:{session['port']}",
                 f"ops@{target_host}",
             ],
             stdin=subprocess.DEVNULL,
@@ -2229,12 +2341,12 @@ def database_actions(context: Context, scope, prompts) -> list:
                 f"{GREEN}Tunnel open for {session['minutes']} min{RESET}  (pgAdmin, TablePlus, psql…)"
             )
             print(f"  host      127.0.0.1")
-            print(f"  port      {LOCAL_PORT}")
+            print(f"  port      {port}")
             print(f"  database  {session['database']}")
             print(f"  user      {session['user']}")
             print(f"  password  {session['password']}")
             print(
-                f"  url       postgresql://{session['user']}:{session['password']}@127.0.0.1:{LOCAL_PORT}/{session['database']}"
+                f"  url       postgresql://{session['user']}:{session['password']}@127.0.0.1:{port}/{session['database']}"
             )
             print(
                 f"{DIM}  expires {session['expires_at']} · the role is dropped when this closes{RESET}"

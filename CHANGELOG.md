@@ -7,6 +7,17 @@ release.
 
 ## [Unreleased]
 
+- `Grafana: issue a read-only token` in the console: a Viewer service
+  account `platform-read` and a thirty-day token, written beside the admin
+  password with mode 0600. It reads dashboards and queries Loki and
+  Prometheus, and cannot edit, administer or reach the host. The console
+  prints ready queries that read the token and the tunnel's address from
+  files.
+- A tunnel takes the next free local port when its usual one is busy, so the
+  Grafanas of two hosts — or two database tunnels — are open at once. An
+  open Grafana tunnel writes its address to `<host>-grafana.url` and removes
+  the file when it closes.
+
 ## [0.39.0] - 2026-12-04
 
 - `database.diagnostics` in the manifest, for a database the platform runs:
