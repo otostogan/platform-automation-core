@@ -44,6 +44,9 @@ outputs:
     healthcheck_path:
         description: Validated application healthcheck path
         value: ${{ steps.prepare.outputs.healthcheck_path }}
+    healthcheck_protected:
+        description: true when the proxy asks for a password on the healthcheck address
+        value: ${{ steps.prepare.outputs.healthcheck_protected }}
 
 runs:
     using: composite

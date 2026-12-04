@@ -8,6 +8,26 @@ from .build_bundle import BundleError, create_bundle
 from .validate_manifest import load_yaml
 
 
+def healthcheck_behind_login(manifest: dict) -> bool:
+    """Whether the proxy asks for a password on the healthcheck address.
+
+    The deployment is verified a second time through the proxy, the way a
+    visitor arrives. Where the first domain is closed by ``auth`` — the
+    whole host, or a path that covers the healthcheck — the proxy answers
+    401 before the application is asked, and that answer is the proof: the
+    host is routed and the lock is on.
+    """
+    domain = manifest["domains"][0]
+    auth = domain.get("auth")
+    if not isinstance(auth, dict):
+        return False
+    paths = auth.get("paths")
+    if not paths:
+        return True
+    target = str(manifest["service"]["healthcheck"]["path"])
+    return any(target == path or target.startswith(path + "/") for path in paths)
+
+
 def parse_arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Prepare a validated platform deployment bundle.",
@@ -82,6 +102,9 @@ def prepare_bundle(
         "environment": str(manifest["environment"]),
         "healthcheck_host": str(manifest["domains"][0]["host"]),
         "healthcheck_path": str(manifest["service"]["healthcheck"]["path"]),
+        "healthcheck_protected": (
+            "true" if healthcheck_behind_login(manifest) else "false"
+        ),
     }
 
     write_github_outputs(
