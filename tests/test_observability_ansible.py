@@ -482,12 +482,13 @@ class ObservabilityAlertsTest(unittest.TestCase):
     def test_the_dashboard_asks_only_for_metrics_the_platform_writes(self) -> None:
         import re
 
-        from platform_automation import metrics_export
-
         board = (BUNDLE / "grafana/dashboards/database.json").read_text(
             encoding="utf-8"
         )
-        source = Path(metrics_export.__file__).read_text(encoding="utf-8")
+        # by path: this suite runs where the runtime package is not installed
+        source = (
+            ROLE.parents[1] / "src/platform_automation/metrics_export.py"
+        ).read_text(encoding="utf-8")
         asked = set(re.findall(r"platform_[a-z_]+", board))
         self.assertTrue(asked)
         for name in sorted(asked):

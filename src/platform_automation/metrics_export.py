@@ -15,6 +15,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -726,12 +727,17 @@ def export_samples(
 # local socket. One short read-only session per database every thirty
 # seconds: no exporter to run, no credential to hand out, no network to open.
 
-DATABASE_QUERY_TIMEOUT_SECONDS = 10
+# The whole export has one minute before systemd ends it, and everything
+# else it writes waits behind the databases. So one database gets a few
+# seconds, all of them together a fixed share, and what does not fit is left
+# for the next round thirty seconds later instead of costing the file.
+DATABASE_QUERY_TIMEOUT_SECONDS = 5
+DATABASE_BUDGET_SECONDS = 20
 STATEMENT_LIMIT = 30
 STATEMENT_TEXT_LENGTH = 200
 
 DATABASE_SQL = """
-SET statement_timeout = '5s';
+SET statement_timeout = '3s';
 SET default_transaction_read_only = on;
 SET pg_stat_statements.track = 'none';
 SELECT 'size', '', pg_database_size(current_database());
@@ -761,7 +767,7 @@ SELECT 'counter', name, value
 # own questions never rank among the application's statements. Without the
 # library the setting is a placeholder and changes nothing.
 STATEMENTS_SQL = f"""
-SET statement_timeout = '5s';
+SET statement_timeout = '3s';
 SET pg_stat_statements.track = 'none';
 SELECT 'statement', queryid::text, sum(calls), sum(total_exec_time) / 1000,
        sum(rows),
@@ -797,7 +803,11 @@ DATABASE_HELP = {
 
 
 def database_rows(
-    docker: Path, container: str, sql: str, runner=subprocess.run
+    docker: Path,
+    container: str,
+    sql: str,
+    runner=subprocess.run,
+    timeout: float = DATABASE_QUERY_TIMEOUT_SECONDS,
 ) -> Optional[list]:
     """Tab-separated rows of one psql session, or None when it could not run."""
     try:
@@ -823,7 +833,7 @@ def database_rows(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             check=False,
-            timeout=DATABASE_QUERY_TIMEOUT_SECONDS,
+            timeout=timeout,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -844,16 +854,41 @@ def as_number(text: str) -> Optional[float]:
 
 
 def database_samples(
-    samples: Samples, docker: Path, databases: dict, runner=subprocess.run
+    samples: Samples,
+    docker: Path,
+    databases: dict,
+    runner=subprocess.run,
+    budget: float = DATABASE_BUDGET_SECONDS,
+    clock=time.monotonic,
+    turn: Optional[int] = None,
 ) -> None:
-    """Figures of every database the platform runs for a serving release."""
-    for (project, environment), database in sorted(databases.items()):
+    """Figures of every database the platform runs for a serving release.
+
+    Within ``budget`` seconds in all. A database reached after the budget is
+    spent is not asked and not reported: saying it is down would be a guess,
+    and each round starts one database further along, so the same ones are
+    not always last behind a database that hangs.
+    """
+    deadline = clock() + budget
+    skipped = 0
+    ordered = sorted(databases.items())
+    if ordered:
+        start = (int(time.time() // 30) if turn is None else turn) % len(ordered)
+        ordered = ordered[start:] + ordered[:start]
+
+    def remaining() -> float:
+        return min(DATABASE_QUERY_TIMEOUT_SECONDS, deadline - clock())
+
+    for (project, environment), database in ordered:
+        if remaining() <= 0.5:
+            skipped += 1
+            continue
         scope = {"project": project, "environment": environment}
         container = database_container_name(project, environment)
         wants_statements = bool(
             (database.get("diagnostics") or {}).get("statement_statistics")
         )
-        rows = database_rows(docker, container, DATABASE_SQL, runner)
+        rows = database_rows(docker, container, DATABASE_SQL, runner, remaining())
         samples.add(
             "platform_database_up",
             "gauge",
@@ -919,11 +954,14 @@ def database_samples(
                 {**scope, "state": state},
                 value,
             )
-        if not wants_statements:
+        if not wants_statements or remaining() <= 0.5:
             continue
         # On its own session: until the library is loaded the view answers
         # with an error, and that must not cost the figures above.
-        for row in database_rows(docker, container, STATEMENTS_SQL, runner) or []:
+        statements = database_rows(
+            docker, container, STATEMENTS_SQL, runner, remaining()
+        )
+        for row in statements or []:
             if len(row) < 6 or row[0] != "statement":
                 continue
             calls, seconds, returned = (as_number(item) for item in row[2:5])
@@ -951,6 +989,13 @@ def database_samples(
                 labels,
                 returned,
             )
+    samples.add(
+        "platform_database_unasked",
+        "gauge",
+        "Databases this round did not reach inside its time budget.",
+        {},
+        float(skipped),
+    )
 
 
 def write_atomically(path: Path, text: str) -> None:

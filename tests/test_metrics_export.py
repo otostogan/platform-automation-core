@@ -838,10 +838,59 @@ class DatabaseSamplesTest(unittest.TestCase):
         from platform_automation.metrics_export import database_samples
 
         def runner(command, **options):
-            self.assertLessEqual(options["timeout"], 10)
+            self.assertLessEqual(options["timeout"], 5)
             raise subprocess.TimeoutExpired(command, options["timeout"])
 
         samples = Samples()
         database_samples(samples, Path("docker"), {("shop", "lab"): {}}, runner)
 
         self.assertIn("platform_database_up{", samples.render())
+
+    def test_all_databases_together_fit_the_exports_minute(self) -> None:
+        """systemd ends the export after a minute, and every other figure
+        on the host is written after the databases."""
+        from platform_automation.metrics_export import database_samples
+
+        now = [0.0]
+        asked = []
+
+        def runner(command, **options):
+            asked.append(command[3])
+            now[0] += options["timeout"]  # every one of them hangs
+            raise subprocess.TimeoutExpired(command, options["timeout"])
+
+        databases = {(f"app-{n}", "lab"): {} for n in range(9)}
+        samples = Samples()
+        database_samples(
+            samples, Path("docker"), databases, runner, clock=lambda: now[0], turn=0
+        )
+        text = samples.render()
+
+        self.assertLessEqual(now[0], 20)
+        self.assertEqual(len(asked), 4)
+        self.assertEqual(text.count("platform_database_up{"), 4)
+        # the rest are not called down on a guess; they are counted
+        self.assertIn("platform_database_unasked 5", text)
+
+    def test_the_next_round_starts_one_database_further(self) -> None:
+        from platform_automation.metrics_export import database_samples
+
+        def first_asked(turn: int) -> str:
+            asked = []
+
+            def runner(command, **options):
+                asked.append(command[3])
+                return subprocess.CompletedProcess(command, 2, b"", b"")
+
+            database_samples(
+                Samples(),
+                Path("docker"),
+                {("a", "lab"): {}, ("b", "lab"): {}, ("c", "lab"): {}},
+                runner,
+                turn=turn,
+            )
+            return asked[0]
+
+        self.assertEqual(first_asked(0), "platform-db-a-lab-postgres-1")
+        self.assertEqual(first_asked(1), "platform-db-b-lab-postgres-1")
+        self.assertEqual(first_asked(3), "platform-db-a-lab-postgres-1")
