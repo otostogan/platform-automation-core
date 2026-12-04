@@ -35,6 +35,11 @@ from .observability_bundle import (
     load_document,
     provisioned,
 )
+from .database_runtime import (
+    DATABASE_NAME,
+    DATABASE_USER,
+    database_container_name,
+)
 from .domains import domain_service
 from .release_ledger import (
     ReleaseLedgerError,
@@ -469,6 +474,7 @@ def release_samples(
     declared: Optional[dict] = None,
     dashboards: Optional[dict] = None,
     exports_root: Path = DEFAULT_EXPORTS_ROOT,
+    databases: Optional[dict] = None,
 ) -> bool:
     """Returns whether the ledger could be walked at all.
 
@@ -578,6 +584,13 @@ def release_samples(
                         )
                     except (ComposeRuntimeError, ObservabilityBundleError, OSError):
                         dashboards[folder] = None
+                database = manifest.get("database") or {}
+                if (
+                    databases is not None
+                    and database.get("mode") == "docker"
+                    and not is_retired(projects_root, project, environment)
+                ):
+                    databases[(project, environment)] = database
                 service = manifest.get("service") or {}
                 if service.get("metrics") is not None:
                     samples.add(
@@ -708,6 +721,238 @@ def export_samples(
             )
 
 
+# ----------------------------------------------------------------- databases
+# The platform's own PostgreSQL, asked from inside its container over the
+# local socket. One short read-only session per database every thirty
+# seconds: no exporter to run, no credential to hand out, no network to open.
+
+DATABASE_QUERY_TIMEOUT_SECONDS = 10
+STATEMENT_LIMIT = 30
+STATEMENT_TEXT_LENGTH = 200
+
+DATABASE_SQL = """
+SET statement_timeout = '5s';
+SET default_transaction_read_only = on;
+SET pg_stat_statements.track = 'none';
+SELECT 'size', '', pg_database_size(current_database());
+SELECT 'limit', '', current_setting('max_connections');
+SELECT 'connections', coalesce(state, 'other'), count(*)
+  FROM pg_stat_activity
+ WHERE datname = current_database() AND pid <> pg_backend_pid()
+ GROUP BY 2;
+SELECT 'longest', '', coalesce(extract(epoch FROM max(now() - xact_start)), 0)
+  FROM pg_stat_activity
+ WHERE datname = current_database() AND pid <> pg_backend_pid()
+   AND state <> 'idle';
+SELECT 'counter', name, value
+  FROM pg_stat_database,
+       LATERAL (VALUES ('commit', xact_commit), ('rollback', xact_rollback),
+                       ('hit', blks_hit), ('read', blks_read),
+                       ('deadlocks', deadlocks), ('temp_bytes', temp_bytes),
+                       ('returned', tup_returned), ('fetched', tup_fetched),
+                       ('inserted', tup_inserted), ('updated', tup_updated),
+                       ('deleted', tup_deleted)) AS counters(name, value)
+ WHERE datname = current_database();
+"""
+
+# Normalised text only: the view keeps constants as $1, and utility commands
+# are not tracked. Whitespace is folded so one statement is one line.
+# Both sessions switch tracking off for themselves first, so the platform's
+# own questions never rank among the application's statements. Without the
+# library the setting is a placeholder and changes nothing.
+STATEMENTS_SQL = f"""
+SET statement_timeout = '5s';
+SET pg_stat_statements.track = 'none';
+SELECT 'statement', queryid::text, sum(calls), sum(total_exec_time) / 1000,
+       sum(rows),
+       left(regexp_replace(min(query), '\\s+', ' ', 'g'), {STATEMENT_TEXT_LENGTH})
+  FROM pg_stat_statements
+ WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database())
+   AND queryid IS NOT NULL
+ GROUP BY queryid
+ ORDER BY sum(total_exec_time) DESC
+ LIMIT {STATEMENT_LIMIT};
+"""
+
+DATABASE_COUNTERS = {
+    "commit": ("platform_database_transactions_total", {"outcome": "commit"}),
+    "rollback": ("platform_database_transactions_total", {"outcome": "rollback"}),
+    "hit": ("platform_database_blocks_total", {"source": "cache"}),
+    "read": ("platform_database_blocks_total", {"source": "disk"}),
+    "deadlocks": ("platform_database_deadlocks_total", {}),
+    "temp_bytes": ("platform_database_temp_bytes_total", {}),
+    "returned": ("platform_database_rows_total", {"operation": "returned"}),
+    "fetched": ("platform_database_rows_total", {"operation": "fetched"}),
+    "inserted": ("platform_database_rows_total", {"operation": "inserted"}),
+    "updated": ("platform_database_rows_total", {"operation": "updated"}),
+    "deleted": ("platform_database_rows_total", {"operation": "deleted"}),
+}
+DATABASE_HELP = {
+    "platform_database_transactions_total": "Transactions since the database started, by outcome.",
+    "platform_database_blocks_total": "Blocks read, from the buffer cache or from disk.",
+    "platform_database_deadlocks_total": "Deadlocks detected.",
+    "platform_database_temp_bytes_total": "Bytes written to temporary files by queries.",
+    "platform_database_rows_total": "Rows returned, fetched or changed by queries.",
+}
+
+
+def database_rows(
+    docker: Path, container: str, sql: str, runner=subprocess.run
+) -> Optional[list]:
+    """Tab-separated rows of one psql session, or None when it could not run."""
+    try:
+        result = runner(
+            [
+                str(docker),
+                "exec",
+                "--interactive",
+                container,
+                "psql",
+                "--username",
+                DATABASE_USER,
+                "--dbname",
+                DATABASE_NAME,
+                "--no-psqlrc",
+                "--quiet",
+                "--no-align",
+                "--tuples-only",
+                "--field-separator",
+                "\t",
+            ],
+            input=sql.encode("utf-8"),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+            timeout=DATABASE_QUERY_TIMEOUT_SECONDS,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0:
+        return None
+    return [
+        line.split("\t")
+        for line in result.stdout.decode("utf-8", "replace").splitlines()
+        if line.strip()
+    ]
+
+
+def as_number(text: str) -> Optional[float]:
+    try:
+        return float(text)
+    except ValueError:
+        return None
+
+
+def database_samples(
+    samples: Samples, docker: Path, databases: dict, runner=subprocess.run
+) -> None:
+    """Figures of every database the platform runs for a serving release."""
+    for (project, environment), database in sorted(databases.items()):
+        scope = {"project": project, "environment": environment}
+        container = database_container_name(project, environment)
+        wants_statements = bool(
+            (database.get("diagnostics") or {}).get("statement_statistics")
+        )
+        rows = database_rows(docker, container, DATABASE_SQL, runner)
+        samples.add(
+            "platform_database_up",
+            "gauge",
+            "1 when the database answered the platform's own query.",
+            scope,
+            0.0 if rows is None else 1.0,
+        )
+        samples.add(
+            "platform_database_statement_statistics",
+            "gauge",
+            "1 when the serving release asks for statement statistics.",
+            scope,
+            1.0 if wants_statements else 0.0,
+        )
+        if rows is None:
+            continue
+        states: dict = {}
+        for row in rows:
+            if len(row) < 3:
+                continue
+            kind, name, value = row[0], row[1], as_number(row[2])
+            if value is None:
+                continue
+            if kind == "size":
+                samples.add(
+                    "platform_database_size_bytes",
+                    "gauge",
+                    "Size of the application's database on disk.",
+                    scope,
+                    value,
+                )
+            elif kind == "limit":
+                samples.add(
+                    "platform_database_connections_limit",
+                    "gauge",
+                    "max_connections of the server.",
+                    scope,
+                    value,
+                )
+            elif kind == "connections":
+                states[name] = value
+            elif kind == "longest":
+                samples.add(
+                    "platform_database_longest_transaction_seconds",
+                    "gauge",
+                    "Age of the oldest transaction still open.",
+                    scope,
+                    value,
+                )
+            elif kind == "counter" and name in DATABASE_COUNTERS:
+                metric, labels = DATABASE_COUNTERS[name]
+                samples.add(
+                    metric, "counter", DATABASE_HELP[metric], {**scope, **labels}, value
+                )
+        # the states an operator reads are always there, at zero when empty
+        for state in ("active", "idle", "idle in transaction"):
+            states.setdefault(state, 0.0)
+        for state, value in sorted(states.items()):
+            samples.add(
+                "platform_database_connections",
+                "gauge",
+                "Connections to the application's database, by state.",
+                {**scope, "state": state},
+                value,
+            )
+        if not wants_statements:
+            continue
+        # On its own session: until the library is loaded the view answers
+        # with an error, and that must not cost the figures above.
+        for row in database_rows(docker, container, STATEMENTS_SQL, runner) or []:
+            if len(row) < 6 or row[0] != "statement":
+                continue
+            calls, seconds, returned = (as_number(item) for item in row[2:5])
+            if calls is None or seconds is None or returned is None:
+                continue
+            labels = {**scope, "queryid": row[1], "query": row[5]}
+            samples.add(
+                "platform_database_statement_calls_total",
+                "counter",
+                "Executions of a statement, the costliest statements only.",
+                labels,
+                calls,
+            )
+            samples.add(
+                "platform_database_statement_seconds_total",
+                "counter",
+                "Time spent executing a statement.",
+                labels,
+                seconds,
+            )
+            samples.add(
+                "platform_database_statement_rows_total",
+                "counter",
+                "Rows a statement returned or changed.",
+                labels,
+                returned,
+            )
+
+
 def write_atomically(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary = tempfile.mkstemp(prefix=".platform.prom.", dir=path.parent)
@@ -735,6 +980,7 @@ def collect(
 ) -> str:
     samples = Samples()
     container_samples(samples, docker, runner)
+    databases: dict = {}
     walked = release_samples(
         samples,
         projects_root,
@@ -743,7 +989,9 @@ def collect(
         declared,
         dashboards,
         exports_root,
+        databases,
     )
+    database_samples(samples, docker, databases, runner)
     if outcome is not None:
         outcome["ledger"] = walked
     stamp = datetime.now(timezone.utc).timestamp() if now is None else now

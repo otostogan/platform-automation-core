@@ -300,6 +300,48 @@ class ManifestValidatorTest(unittest.TestCase):
                     errors,
                 )
 
+    def test_accepts_database_diagnostics(self) -> None:
+        for diagnostics in (
+            {"slow_query_ms": 100},
+            {"statement_statistics": True},
+            {"slow_query_ms": 10, "statement_statistics": False},
+        ):
+            with self.subTest(diagnostics=diagnostics):
+                manifest = self.docker_database_manifest()
+                manifest["database"]["diagnostics"] = diagnostics
+                self.assertEqual(self.validate(manifest), [])
+
+    def test_rejects_diagnostics_the_platform_does_not_know(self) -> None:
+        for diagnostics in (
+            {},
+            {"slow_query_ms": 5},  # every statement in the log is not a slow log
+            {"slow_query_ms": "100ms"},
+            {"statement_statistics": "yes"},
+            {"log_statement": "all"},  # a short list, not PostgreSQL's whole one
+            {"shared_preload_libraries": "auto_explain"},
+        ):
+            with self.subTest(diagnostics=diagnostics):
+                manifest = self.docker_database_manifest()
+                manifest["database"]["diagnostics"] = diagnostics
+                errors = self.validate(manifest)
+                self.assertTrue(
+                    any(e.startswith("$.database.diagnostics") for e in errors), errors
+                )
+
+    def test_only_the_platforms_own_database_takes_diagnostics(self) -> None:
+        external = copy.deepcopy(self.valid_manifest)
+        external["database"] = {
+            "mode": "external",
+            "postgres_major": 17,
+            "backup_enabled": False,
+        }
+        self.assertEqual(self.validate(external), [])
+        for manifest in (self.none_database_manifest(), external):
+            with self.subTest(mode=manifest["database"]["mode"]):
+                manifest["database"]["diagnostics"] = {"slow_query_ms": 100}
+                errors = self.validate(manifest)
+                self.assertTrue(any(e.startswith("$.database") for e in errors), errors)
+
     def resourced_manifest(self, **resources) -> dict:
         manifest = self.docker_database_manifest()
         manifest["database"]["resources"] = resources

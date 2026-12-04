@@ -667,3 +667,181 @@ class ApplicationDashboardsTest(unittest.TestCase):
         self.assertIn(
             "platform_ledger_readable 0", (base / "platform.prom").read_text()
         )
+
+
+class DatabasesOfServingReleasesTest(unittest.TestCase):
+    """Which databases are asked: the platform's own, of applications in service."""
+
+    def found(self, database: dict, retired: bool = False) -> dict:
+        from unittest import mock
+
+        from platform_automation import metrics_export
+
+        manifest = {
+            "service": {"web": "web"},
+            "domains": [],
+            "database": database,
+        }
+        databases: dict = {}
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.multiple(
+                metrics_export,
+                list_project_scopes=lambda root: [("shop", "lab")],
+                list_release_records=lambda *_: [ReleaseSamplesTest.RECORD],
+                is_retired=lambda *_: retired,
+                resolve_release_bundle=lambda record, root: Path(directory),
+                load_staged_manifest=lambda bundle: manifest,
+            ),
+        ):
+            none = Path(directory) / "none"
+            release_samples(Samples(), none, none, none, databases=databases)
+        return databases
+
+    def test_a_platform_database_is_asked(self) -> None:
+        database = {"mode": "docker", "diagnostics": {"statement_statistics": True}}
+
+        self.assertEqual(self.found(database), {("shop", "lab"): database})
+
+    def test_a_database_the_platform_does_not_run_is_not(self) -> None:
+        self.assertEqual(self.found({"mode": "external"}), {})
+        self.assertEqual(self.found({"mode": "none"}), {})
+
+    def test_a_retired_application_is_left_alone(self) -> None:
+        self.assertEqual(self.found({"mode": "docker"}, retired=True), {})
+
+
+class DatabaseSamplesTest(unittest.TestCase):
+    """The platform's own PostgreSQL, asked over the socket of its container."""
+
+    FIGURES = (
+        "size\t\t9713343\n"
+        "limit\t\t100\n"
+        "connections\tactive\t3\n"
+        "connections\tidle in transaction\t1\n"
+        "longest\t\t42.5\n"
+        "counter\tcommit\t800\n"
+        "counter\trollback\t4\n"
+        "counter\thit\t86767\n"
+        "counter\tread\t292\n"
+        "counter\tdeadlocks\t0\n"
+        "counter\tunknown_counter\t7\n"
+    )
+    STATEMENTS = (
+        "statement\t-4171538690035940787\t928\t1.17\t928\t"
+        "SELECT id, name FROM residents WHERE phone = $1\n"
+        "statement\t77\t23\t0.85\t23\tSELECT count(*) FROM residents WHERE name LIKE $1\n"
+        "statement\tbroken\n"
+    )
+
+    def render(self, database: dict, answers: dict) -> tuple:
+        from platform_automation.metrics_export import database_samples
+
+        calls = []
+
+        def runner(command, **options):
+            sql = options["input"].decode("utf-8")
+            calls.append((command, sql))
+            kind = "statements" if "FROM pg_stat_statements" in sql else "figures"
+            answer = answers.get(kind)
+            if answer is None:
+                return subprocess.CompletedProcess(command, 2, b"", b"no")
+            return subprocess.CompletedProcess(command, 0, answer.encode(), b"")
+
+        samples = Samples()
+        database_samples(samples, Path("docker"), {("shop", "lab"): database}, runner)
+        return samples.render(), calls
+
+    def test_figures_are_named_by_project_and_environment(self) -> None:
+        text, calls = self.render({"mode": "docker"}, {"figures": self.FIGURES})
+
+        scope = 'environment="lab",project="shop"'
+        self.assertIn(f"platform_database_up{{{scope}}} 1", text)
+        self.assertIn(f"platform_database_size_bytes{{{scope}}} 9713343", text)
+        self.assertIn(f"platform_database_connections_limit{{{scope}}} 100", text)
+        self.assertIn(
+            f'platform_database_connections{{{scope},state="active"}} 3', text
+        )
+        # a state nobody is in is still a line, at zero, so a graph has no hole
+        self.assertIn(f'platform_database_connections{{{scope},state="idle"}} 0', text)
+        self.assertIn(
+            "platform_database_transactions_total"
+            '{environment="lab",outcome="commit",project="shop"} 800',
+            text,
+        )
+        self.assertIn(
+            f'platform_database_blocks_total{{{scope},source="disk"}} 292', text
+        )
+        self.assertIn(
+            f"platform_database_longest_transaction_seconds{{{scope}}} 42.5", text
+        )
+        self.assertNotIn("unknown_counter", text)
+        # one session, inside the container, with no credential on the command line
+        self.assertEqual(len(calls), 1)
+        command, sql = calls[0]
+        self.assertEqual(
+            command[:4],
+            ["docker", "exec", "--interactive", "platform-db-shop-lab-postgres-1"],
+        )
+        self.assertFalse(any("PGPASSWORD" in word for word in command))
+        self.assertIn("SET default_transaction_read_only = on;", sql)
+
+    def test_statements_are_asked_only_when_the_manifest_wants_them(self) -> None:
+        text, calls = self.render(
+            {"mode": "docker", "diagnostics": {"slow_query_ms": 100}},
+            {"figures": self.FIGURES, "statements": self.STATEMENTS},
+        )
+
+        self.assertEqual(len(calls), 1)
+        self.assertNotIn("platform_database_statement_calls_total", text)
+        self.assertIn("platform_database_statement_statistics{", text)
+
+    def test_statements_carry_their_normalised_text(self) -> None:
+        text, calls = self.render(
+            {"mode": "docker", "diagnostics": {"statement_statistics": True}},
+            {"figures": self.FIGURES, "statements": self.STATEMENTS},
+        )
+
+        self.assertEqual(len(calls), 2)
+        labels = (
+            'environment="lab",project="shop",'
+            'query="SELECT id, name FROM residents WHERE phone = $1",'
+            'queryid="-4171538690035940787"'
+        )
+        self.assertIn(f"platform_database_statement_calls_total{{{labels}}} 928", text)
+        self.assertIn(
+            f"platform_database_statement_seconds_total{{{labels}}} 1.17", text
+        )
+        self.assertIn(f"platform_database_statement_rows_total{{{labels}}} 928", text)
+        self.assertEqual(text.count("platform_database_statement_calls_total{"), 2)
+        # the platform's own questions never rank among the application's
+        for _, sql in calls:
+            self.assertIn("SET pg_stat_statements.track = 'none';", sql)
+
+    def test_a_view_that_does_not_answer_costs_only_the_statements(self) -> None:
+        text, _ = self.render(
+            {"mode": "docker", "diagnostics": {"statement_statistics": True}},
+            {"figures": self.FIGURES},
+        )
+
+        self.assertIn("platform_database_up{", text)
+        self.assertIn("platform_database_size_bytes{", text)
+        self.assertNotIn("platform_database_statement_calls_total", text)
+
+    def test_a_database_that_does_not_answer_is_reported_down(self) -> None:
+        text, _ = self.render({"mode": "docker"}, {})
+
+        self.assertIn('platform_database_up{environment="lab",project="shop"} 0', text)
+        self.assertNotIn("platform_database_size_bytes", text)
+
+    def test_a_hung_database_does_not_hang_the_export(self) -> None:
+        from platform_automation.metrics_export import database_samples
+
+        def runner(command, **options):
+            self.assertLessEqual(options["timeout"], 10)
+            raise subprocess.TimeoutExpired(command, options["timeout"])
+
+        samples = Samples()
+        database_samples(samples, Path("docker"), {("shop", "lab"): {}}, runner)
+
+        self.assertIn("platform_database_up{", samples.render())

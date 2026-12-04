@@ -439,3 +439,56 @@ class ObservabilityAlertsTest(unittest.TestCase):
         tasks = (ROLE / "tasks/configure.yml").read_text(encoding="utf-8")
         self.assertIn('variable_start_string: "[["', tasks)
         self.assertIn("grafana/provisioning/alerting/notifications.yaml", tasks)
+
+    def test_the_database_dashboard_reads_one_database_at_a_time(self) -> None:
+        board = json.loads(
+            (BUNDLE / "grafana/dashboards/database.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(board["uid"], "platform-database")
+        self.assertFalse(board["editable"])
+        self.assertIn(
+            "grafana/dashboards/database.json", DEFAULTS["observability_bundle_files"]
+        )
+        self.assertEqual(
+            [variable["name"] for variable in board["templating"]["list"]],
+            ["project", "environment", "search"],
+        )
+        titles = {panel["title"] for panel in board["panels"]}
+        for expected in (
+            "Connections in use",
+            "Oldest open transaction",
+            "Transactions per second",
+            "Connections by state",
+            "Time spent by statement, seconds per second",
+            "Statements over the selected time range",
+            "Slow statements",
+        ):
+            self.assertIn(expected, titles)
+        self.assertEqual(
+            len({panel["id"] for panel in board["panels"]}), len(board["panels"])
+        )
+        for panel in board["panels"]:
+            for target in panel["targets"]:
+                # every query is pinned to the chosen database
+                self.assertIn('project="$project"', target["expr"], panel["title"])
+                self.assertIn(
+                    'environment="$environment"', target["expr"], panel["title"]
+                )
+                self.assertIn(
+                    target["datasource"]["uid"],
+                    ("platform-prometheus", "platform-loki"),
+                )
+
+    def test_the_dashboard_asks_only_for_metrics_the_platform_writes(self) -> None:
+        import re
+
+        from platform_automation import metrics_export
+
+        board = (BUNDLE / "grafana/dashboards/database.json").read_text(
+            encoding="utf-8"
+        )
+        source = Path(metrics_export.__file__).read_text(encoding="utf-8")
+        asked = set(re.findall(r"platform_[a-z_]+", board))
+        self.assertTrue(asked)
+        for name in sorted(asked):
+            self.assertIn(f'"{name}"', source, name)

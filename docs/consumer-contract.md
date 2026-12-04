@@ -33,6 +33,18 @@ required nor injected, no backup timer is reconciled, and `platform backup`,
 `restore` and `verify-backup` refuse with the reason. A Compose file must
 not reference `PLATFORM_DB_NETWORK` unless the mode is `docker`.
 
+With `mode: docker` the block may carry `diagnostics`:
+`slow_query_ms` (10 to 600000) logs statements slower than the threshold,
+with their text and never with their parameter values, and
+`statement_statistics: true` loads `pg_stat_statements` and creates the
+extension. Both are passed to PostgreSQL on its command line, so a change
+restarts the database on the next deployment and overrides what
+`ALTER SYSTEM` wrote into the volume. Utility commands are not tracked. A
+value written into the text of a statement, rather than bound as a
+parameter, is logged with it. Every database the platform runs is also
+measured without any declaration: availability, size, connections,
+transactions and cache use appear on the Database dashboard.
+
 ## Exports
 
 With `database.mode: docker` the manifest may declare `exports`: SQL
