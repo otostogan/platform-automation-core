@@ -23,10 +23,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
+from .deploy import tag_pattern, tag_prefix
+
 REGISTRY = "ghcr.io"
 DEFAULT_PLATFORMS = "linux/amd64"
 BREAK_GLASS = "break-glass"
-TAG_PATTERN = re.compile(r"^v\d+\.\d+\.\d+$")
 PLATFORMS_PATTERN = re.compile(r"^\s*PLATFORMS:\s*(\S+)\s*$", re.M)
 DIGEST_PATTERN = re.compile(r"^sha256:[0-9a-f]{64}$")
 
@@ -66,8 +67,11 @@ def workspace(root: Path, runner=subprocess.run) -> Workspace:
     """Commit, exact release tag and cleanliness of the checkout.
 
     A manual deployment has no run log; the tag and the commit it records
-    are the only link back to what was deployed, so both must be exact.
+    are the only link back to what was deployed, so both must be exact. The
+    tag is this application's own: ``v1.2.3``, or ``crm-v1.2.3`` in a monorepo,
+    where the same commit may carry the tag of another application too.
     """
+    prefix = tag_prefix(root)
     head = _run(["git", "rev-parse", "HEAD"], root, runner)
     if head.returncode != 0:
         raise ManualError("not a git repository, or no commit yet")
@@ -75,10 +79,20 @@ def workspace(root: Path, runner=subprocess.run) -> Workspace:
     status = _run(["git", "status", "--porcelain"], root, runner)
     dirty = bool(_text(status.stdout).strip())
     described = _run(
-        ["git", "describe", "--exact-match", "--tags", "HEAD"], root, runner
+        [
+            "git",
+            "describe",
+            "--exact-match",
+            "--tags",
+            "--match",
+            f"{prefix}[0-9]*",
+            "HEAD",
+        ],
+        root,
+        runner,
     )
     tag = _text(described.stdout).strip() if described.returncode == 0 else None
-    if tag and not TAG_PATTERN.fullmatch(tag):
+    if tag and not tag_pattern(prefix).fullmatch(tag):
         tag = None
     return Workspace(commit=commit, tag=tag, dirty=dirty)
 
@@ -91,7 +105,8 @@ def require_deployable(state: Workspace) -> None:
         )
     if state.tag is None:
         raise ManualError(
-            "HEAD is not at a release tag (vX.Y.Z); tag the commit first — "
+            "HEAD is not at a release tag of this application (vX.Y.Z, or "
+            "<name>-vX.Y.Z in a monorepo); tag the commit first — "
             "the post-commit hook does it on a version bump"
         )
 

@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest import mock
 
 from platform_automation.operator.manual import (
     DEFAULT_PLATFORMS,
@@ -93,6 +94,53 @@ class WorkspaceTest(unittest.TestCase):
     def test_no_repository_is_an_error(self) -> None:
         with self.assertRaisesRegex(ManualError, "not a git repository"):
             workspace(Path("/nowhere"), fake_git({}))
+
+    def test_a_monorepo_tag_counts_by_the_application_prefix(self) -> None:
+        for tag, seen in (("crm-v0.1.1", "crm-v0.1.1"), ("v0.1.1", None)):
+            with (
+                self.subTest(tag=tag),
+                mock.patch(
+                    "platform_automation.operator.manual.tag_prefix",
+                    return_value="crm-v",
+                ),
+            ):
+                state = workspace(
+                    Path("/repo"),
+                    fake_git(
+                        {
+                            "rev-parse": (0, COMMIT),
+                            "status": (0, ""),
+                            "describe": (0, f"{tag}\n"),
+                        }
+                    ),
+                )
+                self.assertEqual(state.tag, seen)
+
+    def test_git_is_asked_only_for_this_applications_tags(self) -> None:
+        """One commit may carry the tags of two applications; without the
+        match git answers with whichever it finds first."""
+        asked = []
+
+        def runner(command, **kwargs):
+            asked.append(command)
+            out = {"rev-parse": COMMIT, "status": "", "describe": "crm-v0.1.1"}
+            return subprocess.CompletedProcess(
+                command, 0, out[command[1]].encode(), b""
+            )
+
+        with mock.patch(
+            "platform_automation.operator.manual.tag_prefix", return_value="crm-v"
+        ):
+            workspace(Path("/repo"), runner)
+
+        describe = next(command for command in asked if command[1] == "describe")
+        self.assertEqual(
+            describe[describe.index("--match") + 1], "crm-v[0-9]*", describe
+        )
+
+    def test_the_refusal_names_both_shapes_of_a_tag(self) -> None:
+        with self.assertRaisesRegex(ManualError, "<name>-vX.Y.Z in a monorepo"):
+            require_deployable(Workspace(COMMIT, None, False))
 
 
 class WorkflowReadingTest(unittest.TestCase):
