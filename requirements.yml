@@ -1,4 +1,7 @@
 ---
 collections:
-    - name: community.general
-      version: "8.6.0"
+    # community.general 8.6.0, from its source repository and by commit: the
+    # same content Galaxy serves, with one service fewer to wait for.
+    - name: https://github.com/ansible-collections/community.general.git
+      type: git
+      version: 1f0e255a9d1685b0b4740ddbec6af2cf678f946a

@@ -118,6 +118,60 @@ class RecapTest(unittest.TestCase):
         self.assertEqual(command[-2:], ["--limit", "a,b"])
 
 
+class RequirementsWithoutGalaxyTest(unittest.TestCase):
+    """What the core installs from, and what it tells consumers to install from.
+
+    Galaxy holds none of this code and was unreachable for days; every file
+    here names the source repository instead, by a commit and not a tag.
+    """
+
+    ROOT = Path(__file__).resolve().parents[1]
+    FILES = (
+        "requirements.yml",
+        "examples/consumer/company-infra/requirements.yml",
+        "src/platform_automation/templates/infra/requirements.yml",
+    )
+
+    def entries(self, relative: str) -> list:
+        import re
+
+        import yaml
+
+        text = (self.ROOT / relative).read_text(encoding="utf-8")
+        # the template carries {{tokens}} in a URL; they are still YAML scalars
+        document = yaml.safe_load(re.sub(r"\{\{(\w+)\}\}", r"\1", text))
+        return document["collections"]
+
+    def test_every_dependency_names_where_it_comes_from(self) -> None:
+        for relative in self.FILES:
+            for entry in self.entries(relative):
+                with self.subTest(file=relative, name=entry["name"]):
+                    # a bare namespace.name is a question to Galaxy
+                    self.assertIn(entry.get("type"), ("git", "url"), entry)
+                    self.assertTrue(entry["name"].startswith("https://github.com/"))
+
+    def test_a_git_dependency_is_pinned_by_commit(self) -> None:
+        import re
+
+        seen = set()
+        for relative in self.FILES:
+            for entry in self.entries(relative):
+                if entry.get("type") == "git":
+                    self.assertRegex(str(entry["version"]), r"^[0-9a-f]{40}$", relative)
+                    seen.add((entry["name"], entry["version"]))
+        # one dependency, one commit, the same in all three files
+        self.assertEqual(len(seen), 1, seen)
+
+    def test_the_consumer_workflow_installs_dependencies_first(self) -> None:
+        workflow = (
+            self.ROOT / "examples/consumer/company-infra/.github/workflows/converge.yml"
+        ).read_text(encoding="utf-8")
+
+        requirements = workflow.index("--requirement requirements.yml")
+        artifact = workflow.index("ansible-galaxy collection install --force")
+        self.assertLess(requirements, artifact)
+
+
 class InstallTest(unittest.TestCase):
     def setUp(self) -> None:
         import tempfile
@@ -144,6 +198,21 @@ class InstallTest(unittest.TestCase):
         used = install_collection(self.root, "v0.16.1", runner)
         self.assertEqual(len(calls), 2)
         self.assertIn("download/v0.16.1/", used)
+        # asking for the dependencies of the artifact is asking Galaxy again
+        self.assertIn("--no-deps", calls[1])
+        self.assertNotIn("--no-deps", calls[0])
+
+    def test_a_galaxy_outage_does_not_stop_the_pin(self) -> None:
+        def runner(command, **_):
+            if command[-1].endswith("requirements.yml"):
+                return completed(
+                    "ERROR! Error when finding available api versions from default"
+                    " (HTTP Code: 503, Message: Service Unavailable)\n",
+                    1,
+                )
+            return completed("otostogan.platform:0.16.1 was installed successfully\n")
+
+        self.assertIn("--no-deps", install_collection(self.root, "v0.16.1", runner))
 
     def test_both_attempts_failing_names_the_last_error(self) -> None:
         runner = lambda command, **_: completed("ERROR! nope\n", 1)

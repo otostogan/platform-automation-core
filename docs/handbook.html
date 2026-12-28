@@ -10758,13 +10758,21 @@ all:
       <details class="fold"><summary><code>requirements.yml</code></summary><div class="inner">
 <pre><code>---
 collections:
-    - name: community.general
-      version: "8.6.0"
+    # community.general 8.6.0, from its source repository and by commit: the
+    # same content Galaxy serves, with one service fewer to wait for.
+    - name: https://github.com/ansible-collections/community.general.git
+      type: git
+      version: 1f0e255a9d1685b0b4740ddbec6af2cf678f946a
 
     - name: &gt;-
           https://github.com/otostogan/platform-automation-core/releases/download/v0.39.2/otostogan-platform-0.39.2.tar.gz
       type: url</code></pre>
-        <p>Версия стоит в двух местах одной строки — в теге и в имени файла.</p>
+        <p>Версия стоит в двух местах одной строки — в теге и в имени файла.
+        <code>community.general</code> берётся из своего репозитория на GitHub и
+        закреплена коммитом тега <code>8.6.0</code>: это то же содержимое, что отдаёт
+        Ansible Galaxy, но установка, выпуск и конвергенция не ждут отдельного
+        сервиса, который бывает недоступен сутками. Ставится она сборкой из исходников,
+        поэтому на машине нужен <code>git</code>.</p>
       </div></details>
 
       <details class="fold"><summary><code>inventory/bootstrap.yml</code></summary><div class="inner">
@@ -15282,8 +15290,11 @@ users_ops_ssh_keys:
       <p>Версионируется единственная вещь — <em>какую версию ядра ставят
       серверы</em>, и записана она адресом артефакта выпуска:</p>
 <pre><code>collections:
-    - name: community.general
-      version: "8.6.0"
+    # community.general 8.6.0, from its source repository and by commit: the
+    # same content Galaxy serves, with one service fewer to wait for.
+    - name: https://github.com/ansible-collections/community.general.git
+      type: git
+      version: 1f0e255a9d1685b0b4740ddbec6af2cf678f946a
 
     - name: >-
           https://github.com/otostogan/platform-automation-core/releases/download/v0.39.2/otostogan-platform-0.39.2.tar.gz
@@ -16076,6 +16087,8 @@ users_ops_ssh_keys:
           		<dl>
           			<dt><code>ansible-galaxy</code> не может скачать архив</dt>
           			<dd>В ссылке опечатка: тег и имя файла содержат номер версии дважды, и меняются оба. Сверьте, что версия в пути и в имени архива одна и та же.</dd>
+          			<dt><code>Error when finding available api versions from default</code> и код 503</dt>
+          			<dd>Установка пошла в Ansible Galaxy, а он не отвечает. В <code>requirements.yml</code> осталась прежняя запись <code>- name: community.general</code> с <code>version: "8.6.0"</code>: замените её записью из шаблона на <a href="#/ref-layout">карте репозиториев</a> — та же версия из GitHub, по коммиту. После этого Galaxy для установки не нужен.</dd>
           			<dt>Скачалось, но установка отвергнута</dt>
           			<dd>Архив повреждён или это не тот файл. Ядро публичное — ссылку можно открыть браузером и проверить, что отдаётся именно архив коллекции.</dd>
           			<dt>Хочется поднять версию сразу на несколько</dt>

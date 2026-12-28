@@ -7,6 +7,20 @@ release.
 
 ## [Unreleased]
 
+- Nothing installs through Ansible Galaxy any more. `community.general`
+  8.6.0 is taken from its source repository on GitHub, pinned by the commit
+  of the tag, in the core's own `requirements.yml`, in the template
+  `platform new company-infra` writes and in the consumer example. Galaxy was
+  down for days: every check and release of the core, and every installation
+  on a clean machine, stopped on a service that holds none of our code. The
+  content is the same; the installation builds it from source and needs
+  `git`.
+- The consumer converge workflow installs `requirements.yml` before the
+  collection artifact. In the old order the artifact's declared dependency
+  sent `ansible-galaxy` to Galaxy on a clean runner.
+- `platform update` in an infrastructure installs the core without resolving
+  dependencies when the requirements file cannot be installed, so an
+  infrastructure that still names Galaxy can move its pin during an outage.
 - `Deploy without GitHub` accepts the release tag of an application in a
   monorepo. The tag pattern was fixed at `vX.Y.Z`, so a checkout at
   `crm-v0.1.0` was refused with "HEAD is not at a release tag". The console

@@ -132,12 +132,15 @@ def host_version(
 
 
 def install_collection(root: Path, tag: str, runner=subprocess.run) -> str:
-    """``ansible-galaxy … --requirement``; the artifact URL when Galaxy times out.
+    """``ansible-galaxy … --requirement``; the artifact URL when that fails.
 
-    Galaxy serves ``community.general`` and has been slow enough to time out
-    twice in one afternoon; the core itself comes from GitHub and is what
-    actually changes, so it is installed directly when the first attempt
-    fails. Returns the command that succeeded.
+    An infrastructure whose ``requirements.yml`` still takes
+    ``community.general`` from Galaxy cannot install while Galaxy is slow or
+    down — it has been both, once for days. The core itself comes from GitHub
+    and is what actually changes, so it is installed directly when the first
+    attempt fails, without its dependencies: asking for them is asking
+    Galaxy again, and the one it needs is already on the workstation from
+    an earlier install. Returns the command that succeeded.
     """
     galaxy = root / ".venv/bin/ansible-galaxy"
     if not galaxy.is_file():
@@ -160,6 +163,7 @@ def install_collection(root: Path, tag: str, runner=subprocess.run) -> str:
             "collection",
             "install",
             "--force",
+            "--no-deps",
             "--timeout",
             str(GALAXY_TIMEOUT_SECONDS),
             artifact_url(tag),
