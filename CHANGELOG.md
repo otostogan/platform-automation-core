@@ -7,6 +7,13 @@ release.
 
 ## [Unreleased]
 
+- `Deploy without GitHub` accepts the release tag of an application in a
+  monorepo. The tag pattern was fixed at `vX.Y.Z`, so a checkout at
+  `crm-v0.1.0` was refused with "HEAD is not at a release tag". The console
+  now reads the application's prefix from its `release.yml`, as the ordinary
+  Deploy does, and asks git only for tags with that prefix — one commit may
+  carry the tag of another application too.
+
 ## [0.39.2] - 2026-12-04
 
 - A deployment of an application whose first domain is closed by `auth` no
