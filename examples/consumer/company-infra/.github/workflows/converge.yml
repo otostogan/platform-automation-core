@@ -25,9 +25,9 @@ jobs:
               env:
                   GH_TOKEN: ${{ secrets.PLATFORM_CORE_TOKEN }}
               run: >-
-                  gh release download v0.39.2
+                  gh release download v0.39.3
                   --repo otostogan/platform-automation-core
-                  --pattern otostogan-platform-0.39.2.tar.gz
+                  --pattern otostogan-platform-0.39.3.tar.gz
                   --pattern SHA256SUMS
                   --dir "${RUNNER_TEMP}/platform-core"
 
@@ -40,7 +40,7 @@ jobs:
                   # collection would send ansible-galaxy to look for one.
                   ( cd "${GITHUB_WORKSPACE}" && ansible-galaxy collection install --requirement requirements.yml )
                   ansible-galaxy collection install --force \
-                      otostogan-platform-0.39.2.tar.gz
+                      otostogan-platform-0.39.3.tar.gz
 
             - name: Connect to the private administration network
               uses: tailscale/github-action@306e68a486fd2350f2bfc3b19fcd143891a4a2d8 # v4
