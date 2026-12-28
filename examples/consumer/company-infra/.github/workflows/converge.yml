@@ -35,10 +35,12 @@ jobs:
               run: |
                   cd "${RUNNER_TEMP}/platform-core"
                   sha256sum --check --ignore-missing SHA256SUMS
-                  ansible-galaxy collection install \
+                  # Dependencies first, from requirements.yml. The collection
+                  # declares community.general, and installed before it the
+                  # collection would send ansible-galaxy to look for one.
+                  ( cd "${GITHUB_WORKSPACE}" && ansible-galaxy collection install --requirement requirements.yml )
+                  ansible-galaxy collection install --force \
                       otostogan-platform-0.39.2.tar.gz
-                  cd "${GITHUB_WORKSPACE}"
-                  ansible-galaxy collection install --requirement requirements.yml
 
             - name: Connect to the private administration network
               uses: tailscale/github-action@306e68a486fd2350f2bfc3b19fcd143891a4a2d8 # v4
