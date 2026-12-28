@@ -7,6 +7,8 @@ release.
 
 ## [Unreleased]
 
+## [0.39.3] - 2026-12-28
+
 - Nothing installs through Ansible Galaxy any more. `community.general`
   8.6.0 is taken from its source repository on GitHub, pinned by the commit
   of the tag, in the core's own `requirements.yml`, in the template
